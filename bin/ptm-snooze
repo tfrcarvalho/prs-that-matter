@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Snooze (temporarily hide) a PR from the ptm menu/notifications, or wake it.
+# Invoked as `ptm snooze <pr-url> <spec>`.
+#
+# Usage:
+#   ptm snooze <pr-url> 1d        # snooze 1 day
+#   ptm snooze <pr-url> 1w        # snooze 1 week
+#   ptm snooze <pr-url> 3d        # any <N>{h,d,w}
+#   ptm snooze <pr-url> clear     # wake (un-snooze) now
+#
+# State file: ~/.cache/ptm/snoozed.tsv  (url <TAB> until_epoch <TAB> label)
+# Expired entries are pruned on every invocation, so snoozes self-heal.
+
+set -euo pipefail
+
+store="${XDG_CACHE_HOME:-$HOME/.cache}/ptm/snoozed.tsv"
+mkdir -p "$(dirname "$store")"
+touch "$store"
+
+url="${1:?usage: ptm snooze <pr-url> <1h|1d|3d|1w|clear>}"
+spec="${2:?usage: ptm snooze <pr-url> <1h|1d|3d|1w|clear>}"
+
+now=$(date +%s)
+
+# Prune expired entries and remove any existing entry for this url (so a
+# re-snooze replaces the old window rather than duplicating it).
+tmp=$(mktemp)
+awk -F'\t' -v now="$now" -v url="$url" '$2+0 > now && $1 != url' "$store" > "$tmp"
+
+if [[ "$spec" != "clear" ]]; then
+    num=${spec%[hdw]}
+    unit=${spec##*[0-9]}
+    case "$unit" in
+        h) secs=$((num * 3600))   ;;
+        d) secs=$((num * 86400))  ;;
+        w) secs=$((num * 604800)) ;;
+        *) echo "ptm snooze: bad duration '$spec' (use e.g. 1h, 1d, 3d, 1w)" >&2
+           rm -f "$tmp"; exit 1 ;;
+    esac
+    until=$((now + secs))
+    label=$(date -r "$until" "+%a %b %d, %H:%M")
+    printf '%s\t%s\t%s\n' "$url" "$until" "$label" >> "$tmp"
+fi
+
+mv "$tmp" "$store"
+
+# Best-effort: nudge SwiftBar to redraw (no-op if not running / not installed).
+open "swiftbar://refreshallplugins" >/dev/null 2>&1 || true

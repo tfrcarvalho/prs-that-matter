@@ -1,0 +1,585 @@
+#!/usr/bin/env bash
+# ptm — "PRs that matter": the PRs that actually need you. Lists open PRs where
+# I'm a reviewer, my own authored PRs (with attention status), and PRs touching
+# paths I watch. Search scope, display shortening, and watched paths come from
+# ~/.config/ptm/config (see config.example). With no ORGS configured it searches
+# every org you can access.
+# Output: aligned table sorted by updated desc. Times shown in your local
+# timezone (per system $TZ / date '+%Z'). The # column is an OSC 8 terminal
+# hyperlink — Cmd+click to open the PR on GitHub (works in iTerm2,
+# Terminal.app, Ghostty, kitty, WezTerm, modern VS Code terminal).
+#
+# Usage:
+#   ptm                  # awaiting + reviewed + "Your PRs" + watched paths
+#   ptm awaiting         # only PRs still needing my review   (--awaiting also works)
+#   ptm mine             # only my own authored PRs, with attention status
+#   ptm watched          # only PRs touching my configured WATCH paths
+#   ptm --refresh        # recompute watched live (default reads the cache)
+#   ptm --owner foo      # override the default orgs (repeatable)
+#   ptm --no-links       # disable hyperlinks (auto-disabled when piped)
+#   ptm notify           # fire macOS notifications (tracks state; for cron/launchd)
+#
+#   ptm agent <cmd>      # manage the background notifier (install, status, run, …)
+#   ptm snooze <url> 1d  # snooze a PR (1d|1w|3d|clear)
+#   ptm open <url>       # copy a PR URL to the clipboard and open it
+#
+# "Your PRs" attention codes (the ball is in your court): CHANGES (changes
+# requested), CI (failing checks), CONFLICT (merge conflict), BEHIND (needs
+# rebase), READY (mergeable now), COMMENTS (new replies), STALE (waiting long);
+# WAITING/DRAFT need no action.
+#
+# Requires: gh, jq. notify also needs terminal-notifier.
+
+set -euo pipefail
+
+# Resolve our real directory even when invoked through a symlink (install.sh
+# symlinks this into ~/.local/bin), so we can find sibling scripts + common lib.
+_mp_src="${BASH_SOURCE[0]}"
+while [ -h "$_mp_src" ]; do
+    _mp_dir="$(cd -P "$(dirname "$_mp_src")" && pwd)"
+    _mp_src="$(readlink "$_mp_src")"; [[ "$_mp_src" != /* ]] && _mp_src="$_mp_dir/$_mp_src"
+done
+_mp_here="$(cd -P "$(dirname "$_mp_src")" && pwd)"
+
+# Subcommand dispatch: management verbs delegate to sibling scripts. The view
+# verbs (awaiting/mine/watched/notify) fall through to the listing logic below.
+case "${1:-}" in
+    agent)  shift; exec "$_mp_here/ptm-agent"  "$@" ;;
+    snooze) shift; exec "$_mp_here/ptm-snooze" "$@" ;;
+    open)   shift; exec "$_mp_here/ptm-open"   "$@" ;;
+esac
+
+source "$_mp_here/ptm-common.sh"
+
+awaiting_only=false
+mine_only=false
+watched_only=false
+notify=false
+refresh=false
+owners=("${ORGS[@]}")
+custom_owners=()
+links=auto
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        awaiting|--awaiting) awaiting_only=true; shift ;;
+        mine|--mine)         mine_only=true; shift ;;
+        watched|--watched)   watched_only=true; shift ;;
+        notify|--notify)     notify=true; shift ;;
+        --refresh)           refresh=true; shift ;;
+        --owner)             custom_owners+=("$2"); shift 2 ;;
+        --no-links)          links=off; shift ;;
+        -h|--help)           sed -n '2,/^$/p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) echo "unknown arg: $1 (try 'ptm -h')" >&2; exit 1 ;;
+    esac
+done
+
+if [[ ${#custom_owners[@]} -gt 0 ]]; then
+    owners=("${custom_owners[@]}")
+fi
+
+mp_owner_flags "${owners[@]}"
+short_json=$(mp_short_json)
+
+# jq program that classifies ONE `gh pr view` JSON blob into a single attention
+# reason code (highest-priority wins) and emits a TSV row:
+#   url <TAB> number <TAB> repo <TAB> title <TAB> reason <TAB> updated(YYYY-MM-DD)
+# repo/number are parsed from the URL (gh pr view has no repository field). The
+# viewer's login is read from $ME in the environment (avoids string interpolation).
+mine_jq='
+  '"$mp_jq_shortrepo"'
+  def lastwho:
+    ( [ (.comments[]?      | {at: .createdAt,   who: (.author.login // "")}),
+        (.latestReviews[]? | {at: .submittedAt, who: (.author.login // "")}) ]
+      | map(select(.at != null and .who != "")) | sort_by(.at) ) as $a
+    | if ($a | length) == 0 then "" else $a[-1].who end;
+  def reason:
+    if .isDraft then "DRAFT"
+    elif .reviewDecision == "CHANGES_REQUESTED" then "CHANGES"
+    elif (([.statusCheckRollup[]? | select(.status=="COMPLETED" and .conclusion=="FAILURE")] | length) > 0)
+         or (.mergeStateStatus=="UNSTABLE") then "CI"
+    elif (.mergeable=="CONFLICTING") or (.mergeStateStatus=="DIRTY") then "CONFLICT"
+    elif .mergeStateStatus=="BEHIND" then "BEHIND"
+    elif .mergeStateStatus=="CLEAN" then "READY"
+    elif (lastwho as $w
+          | ($w != "") and ($w != env.ME)
+            and ($w | test("\\[bot\\]|^github-actions|dependabot|renovate|codecov") | not)) then "COMMENTS"
+    elif ((now - (.updatedAt|fromdateiso8601)) > (7*86400))
+         and ((.reviewDecision=="REVIEW_REQUIRED") or (.mergeStateStatus=="BLOCKED")) then "STALE"
+    else "WAITING" end;
+  ('"$short_json"') as $short
+  | (.url | capture("github\\.com/(?<repo>[^/]+/[^/]+)/pull/(?<num>[0-9]+)")) as $u
+  | [ .url, $u.num, ($u.repo|shortrepo($short)), .title, reason, (.updatedAt|fromdateiso8601|strflocaltime("%Y-%m-%d")) ]
+  | @tsv'
+
+# Emit the classified TSV for all of my open authored PRs (one line per PR).
+# Fetches per-PR detail in parallel; silent (empty) if I have no open PRs.
+classify_mine() {
+    local urls
+    ME=$(gh api user --jq .login 2>/dev/null) || ME=""
+    export ME
+    urls=$(gh search prs --author=@me --state=open "${owner_flags[@]}" \
+        --json url --limit 50 --jq '.[].url')
+    [[ -z "$urls" ]] && return 0
+    printf '%s\n' "$urls" | xargs -P 6 -I {} \
+        gh pr view {} \
+            --json number,title,url,updatedAt,isDraft,reviewDecision,mergeable,mergeStateStatus,statusCheckRollup,latestReviews,comments \
+            --jq "$mine_jq"
+}
+
+# Human label for a reason code (used in notifications).
+reason_label() {
+    case "$1" in
+        CHANGES)  echo "changes requested" ;;
+        CI)       echo "CI failing" ;;
+        CONFLICT) echo "merge conflict" ;;
+        BEHIND)   echo "behind base" ;;
+        READY)    echo "ready to merge" ;;
+        COMMENTS) echo "new comments" ;;
+        STALE)    echo "stale" ;;
+        *)        echo "$1" ;;
+    esac
+}
+
+# Render the "Your PRs" terminal section from classify_mine output. Needs-
+# attention codes sort first, then newest updated. Plain reason codes (not
+# emoji) keep the columns aligned; the # column is an OSC 8 hyperlink. Reads
+# globals: use_links, term_cols.
+render_mine() {
+    local mine
+    mine=$(classify_mine || true)
+    mine=$(printf '%s\n' "$mine" | grep -v '^$' || true)
+
+    printf '── Your PRs ──\n'
+    if [[ -z "$mine" ]]; then
+        printf 'none open.\n'
+        return 0
+    fi
+
+    printf '%s\n' "$mine" \
+        | awk -F'\t' 'BEGIN{OFS="\t";
+              r["CHANGES"]=1; r["CI"]=2; r["CONFLICT"]=3; r["BEHIND"]=4; r["READY"]=5;
+              r["COMMENTS"]=6; r["STALE"]=7; r["WAITING"]=8; r["DRAFT"]=9}
+            { k=r[$5]; if (k=="") k=8; print k, $0 }' \
+        | sort -t"$(printf '\t')" -k1,1n -k7,7r \
+        | cut -f2- \
+        | awk -F'\t' -v use_links="$use_links" -v term_cols="$term_cols" '
+            {
+                n++
+                row[n,1]=$5; row[n,2]=$2; row[n,3]=$3; row[n,4]=$6; row[n,5]=$4; url[n]=$1
+                for (i=1;i<=5;i++) if (length(row[n,i])>w[i]) w[i]=length(row[n,i])
+            }
+            END{
+                hdr[1]="ATTENTION"; hdr[2]="#"; hdr[3]="REPO"; hdr[4]="UPDATED"; hdr[5]="TITLE"
+                for (i=1;i<=5;i++) if (length(hdr[i])>w[i]) w[i]=length(hdr[i])
+                if (term_cols>0){ fixed=w[1]+w[2]+w[3]+w[4]; cap=term_cols-fixed-4*2; if(cap<20)cap=20 }
+                else cap=60
+                if (w[5]>cap) w[5]=cap
+
+                for (i=1;i<=5;i++){ printf "%-*s", w[i], hdr[i]; if(i<5) printf "  " }
+                printf "\n"
+
+                for (rr=1; rr<=n; rr++){
+                    for (i=1;i<=5;i++){
+                        text=row[rr,i]
+                        if (i==5 && length(text)>w[i]) text=substr(text,1,w[i]-3)"..."
+                        if (i==2 && use_links==1){
+                            printf "\033]8;;%s\033\\%s\033]8;;\033\\", url[rr], text
+                            pad=w[i]-length(text); for(j=0;j<pad;j++) printf " "
+                        } else printf "%-*s", w[i], text
+                        if (i<5) printf "  "
+                    }
+                    printf "\n"
+                }
+            }'
+}
+
+# ---- watched paths: open PRs (in WATCH scopes) touching configured globs ----
+# Convert a shell glob to an (unanchored) regex fragment.
+mp_glob_to_re() {
+    local g="$1"
+    g=$(printf '%s' "$g" | sed -E 's/[].[(){}+^$|\\]/\\&/g')   # escape regex metas
+    g=${g//\*/.*}
+    g=${g//\?/.}
+    printf '%s' "$g"
+}
+
+# Emit TSV (url number repo title updated) for open PRs in the WATCH scopes whose
+# changed files match the configured globs. Per-PR file scan is parallelized.
+# No dedup here — the caller removes URLs already shown as awaiting/mine.
+classify_watched() {
+    local entry scope rest re g search_flags urls count
+    local -a globs
+    [[ ${#WATCH[@]} -eq 0 ]] && return 0
+    for entry in "${WATCH[@]}"; do
+        read -r scope rest <<< "$entry"
+        [[ -z "$scope" || -z "${rest:-}" ]] && continue
+        read -ra globs <<< "$rest"        # split on spaces WITHOUT glob expansion
+        re=""
+        for g in "${globs[@]}"; do
+            [[ -z "$g" ]] && continue
+            if [[ -z "$re" ]]; then re="$(mp_glob_to_re "$g")"; else re="$re|$(mp_glob_to_re "$g")"; fi
+        done
+        [[ -z "$re" ]] && continue
+        re="^($re)$"
+        if [[ "$scope" == */* ]]; then search_flags=(--repo "$scope"); else search_flags=(--owner "$scope"); fi
+        urls=$(gh search prs "${search_flags[@]}" --state=open --limit "$WATCH_LIMIT" \
+            --json url --jq '.[].url' 2>/dev/null) || continue
+        [[ -z "$urls" ]] && continue
+        count=$(printf '%s\n' "$urls" | grep -c .)
+        [[ "$count" -ge "$WATCH_LIMIT" ]] && \
+            echo "ptm: watched '$scope' reached WATCH_LIMIT=$WATCH_LIMIT; some open PRs not scanned" >&2
+        printf '%s\n' "$urls" | xargs -P 6 -I {} \
+            gh pr view {} --json url,number,title,updatedAt,files \
+                --jq '{u:.url,n:.number,t:.title,up:.updatedAt,f:[.files[].path]}|@json' 2>/dev/null \
+          | jq -R -r --arg re "$re" '
+                '"$mp_jq_shortrepo"'
+                fromjson? // empty
+                | select(any(.f[]; test($re)))
+                | (.u|capture("github\\.com/(?<repo>[^/]+/[^/]+)/pull/[0-9]+")) as $c
+                | [ .u, (.n|tostring), ($c.repo|shortrepo('"$short_json"')), .t,
+                    (.up|fromdateiso8601|strflocaltime("%Y-%m-%d")) ] | @tsv'
+    done
+}
+
+# Render the "Watched paths" terminal section from TSV input (may be empty).
+# Reads globals: use_links, term_cols.
+render_watched() {
+    local data="$1"
+    printf '── Watched paths ──\n'
+    if [[ -z "$data" ]]; then printf 'none.\n'; return 0; fi
+    printf '%s\n' "$data" | grep -v '^$' | sort -t"$(printf '\t')" -k5,5r \
+        | awk -F'\t' -v use_links="$use_links" -v term_cols="$term_cols" '
+            { n++; url[n]=$1; row[n,1]=$3; row[n,2]=$2; row[n,3]=$5; row[n,4]=$4
+              for (i=1;i<=4;i++) if (length(row[n,i])>w[i]) w[i]=length(row[n,i]) }
+            END{
+                hdr[1]="REPO"; hdr[2]="#"; hdr[3]="UPDATED"; hdr[4]="TITLE"
+                for (i=1;i<=4;i++) if (length(hdr[i])>w[i]) w[i]=length(hdr[i])
+                if (term_cols>0){ fixed=w[1]+w[2]+w[3]; cap=term_cols-fixed-3*2; if(cap<20)cap=20 } else cap=60
+                if (w[4]>cap) w[4]=cap
+                for (i=1;i<=4;i++){ printf "%-*s", w[i], hdr[i]; if(i<4) printf "  " }
+                printf "\n"
+                for (rr=1; rr<=n; rr++){
+                    for (i=1;i<=4;i++){
+                        text=row[rr,i]
+                        if (i==4 && length(text)>w[i]) text=substr(text,1,w[i]-3)"..."
+                        if (i==2 && use_links==1){
+                            printf "\033]8;;%s\033\\%s\033]8;;\033\\", url[rr], text
+                            pad=w[i]-length(text); for(j=0;j<pad;j++) printf " "
+                        } else printf "%-*s", w[i], text
+                        if (i<4) printf "  "
+                    }
+                    printf "\n"
+                }
+            }'
+}
+
+# --notify: check for newly-appeared PRs awaiting my review and fire a single
+# macOS notification summarizing them. Tracks seen PRs in a state file so we
+# only alert on new ones. Designed to run on a schedule (launchd); silent on
+# no change.
+if $notify; then
+    state_dir="$mp_cache_dir"
+    state_file="$state_dir/seen-awaiting.tsv"
+    mkdir -p "$state_dir"
+
+    if ! command -v terminal-notifier >/dev/null 2>&1; then
+        echo "ptm notify: terminal-notifier not found; install with 'brew install terminal-notifier'" >&2
+        exit 1
+    fi
+
+    # Machine-readable awaiting list, tab-separated:
+    #   url <TAB> number <TAB> repo <TAB> title <TAB> author <TAB> updated(YYYY-MM-DD)
+    # (url stays field 1 and number/repo/title stay 2/3/4 so the dedup/diff and
+    #  notification rendering below are unaffected; author/date are extra trailing
+    #  columns consumed by the SwiftBar menu plugin.)
+    # If the gh call fails, exit non-zero WITHOUT touching the state file so we
+    # retry cleanly next interval (set -e handles the failure).
+    current=$(gh search prs --review-requested=@me --state=open "${owner_flags[@]}" \
+        --json number,title,repository,url,author,updatedAt --limit 50 \
+        --jq "$mp_jq_shortrepo"'
+            .[] | "\(.url)\t\(.number)\t\(.repository.nameWithOwner|shortrepo('"$short_json"'))\t\(.title)\t\(.author.login)\t\(.updatedAt | fromdateiso8601 | strflocaltime("%Y-%m-%d"))"')
+
+    # First run: seed the state file silently, no notification storm.
+    if [[ ! -f "$state_file" ]]; then
+        printf '%s\n' "$current" | grep -v '^$' > "$state_file"
+        exit 0
+    fi
+
+    # New URLs = present now but not in the previous seen set.
+    new_urls=$(comm -13 \
+        <(cut -f1 "$state_file" | sort -u) \
+        <(printf '%s\n' "$current" | grep -v '^$' | cut -f1 | sort -u))
+
+    # Don't notify about PRs the user has snoozed (still-active snoozes only).
+    snooze_file="$state_dir/snoozed.tsv"
+    if [[ -s "$snooze_file" ]]; then
+        active_snoozed=$(awk -F'\t' -v now="$(date +%s)" '$2+0 > now {print $1}' "$snooze_file")
+        if [[ -n "$active_snoozed" ]]; then
+            new_urls=$(comm -23 \
+                <(printf '%s\n' "$new_urls" | grep -v '^$' | sort -u) \
+                <(printf '%s\n' "$active_snoozed" | sort -u))
+        fi
+    fi
+
+    # Pull the full lines for the new URLs, preserving current's order.
+    new_lines=$(printf '%s\n' "$current" | grep -v '^$' \
+        | grep -F -f <(printf '%s\n' "$new_urls" | grep -v '^$') || true)
+
+    new_count=$(printf '%s' "$new_lines" | grep -c . || true)
+
+    if [[ "$new_count" -gt 0 ]]; then
+        if [[ "$new_count" -eq 1 ]]; then
+            # Single new PR: clickable straight to it.
+            url=$(printf '%s' "$new_lines" | cut -f1)
+            repo=$(printf '%s' "$new_lines" | cut -f3)   # cache repo is pre-shortened
+            number=$(printf '%s' "$new_lines" | cut -f2)
+            title=$(printf '%s' "$new_lines" | cut -f4)
+            terminal-notifier \
+                -title "PR review requested" \
+                -subtitle "$repo #$number" \
+                -message "$title" \
+                -open "$url" \
+                -sound default \
+                -group "ptm" >/dev/null 2>&1 || true
+        else
+            # Multiple new PRs: one summary listing them. Clicking opens the
+            # GitHub review-requested page (can't deep-link to several at once).
+            body=$(printf '%s\n' "$new_lines" | awk -F'\t' '{ printf "%s #%s  %s\n", $3, $2, $4 }')
+            terminal-notifier \
+                -title "$new_count PRs awaiting review" \
+                -message "$body" \
+                -open "https://github.com/pulls?q=is%3Aopen+is%3Apr+review-requested%3A%40me" \
+                -sound default \
+                -group "ptm" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    # Record the current awaiting set as the new baseline.
+    printf '%s\n' "$current" | grep -v '^$' > "$state_file"
+
+    # --- My own PRs: classify, cache for the menu, notify on transitions ---
+    # mine.tsv columns: url <TAB> number <TAB> repo <TAB> title <TAB> reason <TAB> updated
+    mine_file="$state_dir/mine.tsv"
+    mine_now=$(classify_mine || true)
+
+    if [[ ! -f "$mine_file" ]]; then
+        # First run: seed silently (no notification storm for existing PRs).
+        printf '%s\n' "$mine_now" | grep -v '^$' > "$mine_file"
+    else
+        # Previous reason per URL, to detect transitions INTO a new state.
+        declare -A prev_reason=()
+        while IFS=$'\t' read -r u _n _r _t reason _up; do
+            [[ -n "$u" ]] && prev_reason["$u"]="$reason"
+        done < "$mine_file"
+
+        # Active snoozes (suppress notifications for snoozed PRs).
+        active_snoozed=""
+        if [[ -s "$snooze_file" ]]; then
+            active_snoozed=$(awk -F'\t' -v now="$(date +%s)" '$2+0 > now {print $1}' "$snooze_file")
+        fi
+
+        # Collect PRs that just entered a needs-attention reason.
+        mine_alerts=()
+        while IFS=$'\t' read -r u n r t reason up; do
+            [[ -z "$u" ]] && continue
+            case "$reason" in CHANGES|CI|CONFLICT|BEHIND|READY|COMMENTS) ;; *) continue ;; esac
+            grep -qxF "$u" <<< "$active_snoozed" && continue
+            [[ "${prev_reason[$u]:-}" == "$reason" ]] && continue   # unchanged → no re-alert
+            mine_alerts+=("$u"$'\t'"$n"$'\t'"$r"$'\t'"$t"$'\t'"$reason")   # repo pre-shortened
+        done <<< "$mine_now"
+
+        if [[ ${#mine_alerts[@]} -eq 1 ]]; then
+            IFS=$'\t' read -r u n short t reason <<< "${mine_alerts[0]}"
+            terminal-notifier \
+                -title "Your PR needs attention" \
+                -subtitle "$short #$n — $(reason_label "$reason")" \
+                -message "$t" \
+                -open "$u" \
+                -sound default \
+                -group "ptm-mine" >/dev/null 2>&1 || true
+        elif [[ ${#mine_alerts[@]} -gt 1 ]]; then
+            body=$(printf '%s\n' "${mine_alerts[@]}" | awk -F'\t' -v OFS=' ' '{print $3" #"$2" — "$5}')
+            terminal-notifier \
+                -title "${#mine_alerts[@]} of your PRs need attention" \
+                -message "$body" \
+                -open "https://github.com/pulls?q=is%3Aopen+is%3Apr+author%3A%40me" \
+                -sound default \
+                -group "ptm-mine" >/dev/null 2>&1 || true
+        fi
+
+        printf '%s\n' "$mine_now" | grep -v '^$' > "$mine_file"
+    fi
+
+    # --- Watched paths: classify, cache for the menu, notify on new ones ---
+    # watched.tsv columns: url <TAB> number <TAB> repo <TAB> title <TAB> updated
+    if [[ ${#WATCH[@]} -gt 0 ]]; then
+        watched_file="$state_dir/watched.tsv"
+        # Exclude PRs already shown as awaiting or mine (dedupe the union).
+        # Pass the URL list via the environment (awk -v chokes on newlines).
+        MP_EXCLUDE=$(printf '%s\n%s\n' "$current" "$mine_now" | grep -v '^$' | cut -f1 | sort -u)
+        export MP_EXCLUDE
+        watched_now=$(classify_watched | grep -v '^$' | awk -F'\t' '
+            BEGIN{ n=split(ENVIRON["MP_EXCLUDE"],a,"\n"); for(i=1;i<=n;i++) if(a[i]!="") skip[a[i]]=1 }
+            !($1 in skip)')
+        unset MP_EXCLUDE
+
+        if [[ ! -f "$watched_file" ]]; then
+            printf '%s\n' "$watched_now" | grep -v '^$' > "$watched_file"
+        else
+            if [[ "${NOTIFY_WATCHED:-true}" == true ]]; then
+                w_new=$(comm -13 \
+                    <(cut -f1 "$watched_file" | sort -u) \
+                    <(printf '%s\n' "$watched_now" | grep -v '^$' | cut -f1 | sort -u))
+                # suppress snoozed
+                if [[ -n "${active_snoozed:-}" ]]; then
+                    w_new=$(comm -23 <(printf '%s\n' "$w_new" | grep -v '^$' | sort -u) \
+                                     <(printf '%s\n' "$active_snoozed" | sort -u))
+                fi
+                w_lines=$(printf '%s\n' "$watched_now" | grep -v '^$' \
+                    | grep -F -f <(printf '%s\n' "$w_new" | grep -v '^$') 2>/dev/null || true)
+                w_count=$(printf '%s' "$w_lines" | grep -c . || true)
+                if [[ "$w_count" -eq 1 ]]; then
+                    IFS=$'\t' read -r u n r t up <<< "$w_lines"
+                    terminal-notifier -title "Watched-path PR" -subtitle "$r #$n" -message "$t" \
+                        -open "$u" -sound default -group "ptm-watched" >/dev/null 2>&1 || true
+                elif [[ "$w_count" -gt 1 ]]; then
+                    body=$(printf '%s\n' "$w_lines" | awk -F'\t' '{printf "%s #%s  %s\n", $3, $2, $4}')
+                    terminal-notifier -title "$w_count watched-path PRs" -message "$body" \
+                        -sound default -group "ptm-watched" >/dev/null 2>&1 || true
+                fi
+            fi
+            printf '%s\n' "$watched_now" | grep -v '^$' > "$watched_file"
+        fi
+    fi
+
+    exit 0
+fi
+
+# Enable hyperlinks only when stdout is a terminal (unless explicitly off).
+use_links=0
+if [[ $links == auto && -t 1 ]]; then use_links=1; fi
+if [[ $links == on ]]; then use_links=1; fi
+
+# Detect terminal width to size the TITLE column. Falls back to 0 when piped;
+# awk then uses a fixed 60-char cap instead of computing from width.
+if [[ -t 1 ]]; then
+    term_cols=$(tput cols 2>/dev/null || echo 0)
+else
+    term_cols=0
+fi
+
+# Source for the watched section: live recompute with --refresh, else the cache
+# written by the notify job (fast; may be a few minutes stale).
+watched_data() {
+    if $refresh; then
+        classify_watched | grep -v '^$'
+    elif [[ -f "$mp_cache_dir/watched.tsv" ]]; then
+        grep -v '^$' "$mp_cache_dir/watched.tsv" || true
+    fi
+}
+
+# --mine: show only my own authored PRs with attention status, then stop.
+if $mine_only; then
+    render_mine
+    exit 0
+fi
+
+# --watched: show only the watched-paths section, then stop.
+if $watched_only; then
+    render_watched "$(watched_data)"
+    exit 0
+fi
+
+fmt_jq="$mp_jq_shortrepo"'
+    .[] | "\(.updatedAt)\t\(.number)\t\(.repository.nameWithOwner|shortrepo('"$short_json"'))\t\(.author.login)\t\(.createdAt | fromdateiso8601 | strflocaltime("%Y-%m-%d %H:%M"))\t\(.updatedAt | fromdateiso8601 | strflocaltime("%Y-%m-%d %H:%M"))\t\(.title)\t\(.url)"'
+
+awaiting=$(gh search prs --review-requested=@me --state=open "${owner_flags[@]}" \
+    --json number,title,author,repository,createdAt,updatedAt,url --limit 50 \
+    --jq "$fmt_jq" | awk -F'\t' 'BEGIN{OFS="\t"} {print $1, "AWAITING", $2, $3, $4, $5, $6, $7, $8}')
+
+reviewed=""
+if ! $awaiting_only; then
+    reviewed=$(gh search prs --reviewed-by=@me --state=open "${owner_flags[@]}" \
+        --json number,title,author,repository,createdAt,updatedAt,url --limit 50 \
+        --jq "$fmt_jq" | awk -F'\t' 'BEGIN{OFS="\t"} {print $1, "reviewed", $2, $3, $4, $5, $6, $7, $8}')
+fi
+
+# A PR can be returned by both queries (e.g. reviewed, then a re-review was
+# requested). Dedupe on URL (field 9), keeping AWAITING over reviewed.
+#
+# Drop the leading updatedAt (used only for sorting); awk receives 8 fields:
+#   STATUS, #, REPO, AUTHOR, CREATED, UPDATED, TITLE, URL
+printf '%s\n%s\n' "$awaiting" "$reviewed" \
+    | grep -v '^$' \
+    | sort -r \
+    | awk -F'\t' 'BEGIN{OFS="\t"} {
+        url=$9
+        if (!(url in seen)) { order[++c]=url }
+        if (!(url in seen) || $2=="AWAITING") { rec[url]=$0; seen[url]=1 }
+      }
+      END { for (i=1;i<=c;i++) print rec[order[i]] }' \
+    | cut -f2- \
+    | awk -F'\t' -v use_links="$use_links" -v tz="$(date '+%Z')" -v term_cols="$term_cols" '
+        {
+            n++
+            for (i=1; i<=NF; i++) row[n,i] = $i
+            # widths from the visible columns (1..7)
+            for (i=1; i<=7; i++) if (length($i) > w[i]) w[i] = length($i)
+        }
+        END {
+            hdr[1]="STATUS"; hdr[2]="#"; hdr[3]="REPO"; hdr[4]="AUTHOR"
+            hdr[5]="CREATED (" tz ")"; hdr[6]="UPDATED (" tz ")"; hdr[7]="TITLE"
+            for (i=1; i<=7; i++) if (length(hdr[i]) > w[i]) w[i] = length(hdr[i])
+
+            # Cap TITLE width to fit terminal (6 cols + 6 two-space separators).
+            # Fallback to 60 chars when no terminal width is available (piped).
+            if (term_cols > 0) {
+                fixed = 0
+                for (i=1; i<=6; i++) fixed += w[i]
+                cap = term_cols - fixed - 6*2
+                if (cap < 20) cap = 20
+            } else {
+                cap = 60
+            }
+            if (w[7] > cap) w[7] = cap
+
+            # header
+            for (i=1; i<=7; i++) {
+                printf "%-*s", w[i], hdr[i]
+                if (i < 7) printf "  "
+            }
+            printf "\n"
+
+            for (r=1; r<=n; r++) {
+                for (i=1; i<=7; i++) {
+                    text = row[r,i]
+                    if (i == 7 && length(text) > w[i]) {
+                        text = substr(text, 1, w[i]-3) "..."
+                    }
+                    if (i == 2 && use_links == 1) {
+                        # OSC 8 hyperlink: ESC]8;;URL ESC\ TEXT ESC]8;; ESC\
+                        printf "\033]8;;%s\033\\%s\033]8;;\033\\", row[r,8], text
+                        # column-pad manually (escape sequences are zero-width)
+                        pad = w[i] - length(text)
+                        for (j=0; j<pad; j++) printf " "
+                    } else {
+                        printf "%-*s", w[i], text
+                    }
+                    if (i < 7) printf "  "
+                }
+                printf "\n"
+            }
+        }
+    '
+
+# Append my own authored PRs and watched-path PRs (unless --awaiting narrowed
+# the view). Watched is deduped against awaiting+mine via the cache producer.
+if ! $awaiting_only; then
+    printf '\n'
+    render_mine
+    if [[ ${#WATCH[@]} -gt 0 ]]; then
+        printf '\n'
+        render_watched "$(watched_data)"
+    fi
+fi

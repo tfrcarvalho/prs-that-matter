@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Manage the launchd agent that runs `ptm notify` on a schedule.
+# Invoked as `ptm agent <cmd>`.
+#
+# Usage:
+#   ptm agent install     # load the agent (every 15 min + at login)
+#   ptm agent uninstall   # unload and remove the agent
+#   ptm agent reload      # reinstall (after editing the plist)
+#   ptm agent status      # show whether it's loaded and last exit code
+#   ptm agent run         # trigger a run right now
+#   ptm agent log         # tail the agent log
+#   ptm agent menubar-install   # install SwiftBar menu-bar indicator
+#
+# The plist lives at ~/Library/LaunchAgents/com.<your-username>.ptm.plist
+# (the label is namespaced by your local username).
+
+set -euo pipefail
+
+# Label is namespaced by the local username so it's unique per machine/user.
+label="com.$(id -un).ptm"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+log_file="${XDG_CACHE_HOME:-$HOME/.cache}/ptm/launchd.log"
+domain="gui/$(id -u)"
+interval=900   # seconds between runs (15 min)
+
+# Resolve our real directory through any symlink (install.sh symlinks ptm into
+# ~/.local/bin) so sibling scripts and the plist point at the real repo paths.
+_mp_src="${BASH_SOURCE[0]}"
+while [ -h "$_mp_src" ]; do
+    _mp_dir="$(cd -P "$(dirname "$_mp_src")" && pwd)"
+    _mp_src="$(readlink "$_mp_src")"; [[ "$_mp_src" != /* ]] && _mp_src="$_mp_dir/$_mp_src"
+done
+script_dir="$(cd -P "$(dirname "$_mp_src")" && pwd)"
+ptm="$script_dir/ptm"
+
+# launchd runs with a minimal PATH; include Homebrew's bin so gh/jq/terminal-
+# notifier resolve. Derive the brew prefix (Apple silicon vs Intel) dynamically.
+brew_bin="/opt/homebrew/bin"
+command -v brew >/dev/null 2>&1 && brew_bin="$(brew --prefix)/bin"
+agent_path="$brew_bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \?//'; }
+
+# Write the LaunchAgent plist (used when it's missing on install/reload).
+generate_plist() {
+    if [[ ! -x "$ptm" ]]; then
+        echo "error: ptm not found or not executable at $ptm" >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$plist")" "$(dirname "$log_file")"
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$ptm</string>
+        <string>notify</string>
+    </array>
+    <!-- launchd runs with a minimal PATH; gh, jq, terminal-notifier live here. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$agent_path</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>$interval</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$log_file</string>
+    <key>StandardErrorPath</key>
+    <string>$log_file</string>
+</dict>
+</plist>
+EOF
+    echo "wrote plist: $plist"
+}
+
+require_plist() {
+    if [[ ! -f "$plist" ]]; then
+        echo "error: plist not found at $plist" >&2
+        exit 1
+    fi
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    install)
+        # Always (re)generate the plist — it's fully derived, so this also
+        # repoints an older install at the current script location.
+        generate_plist
+        # bootout first so install is idempotent (ignore "not loaded" error)
+        launchctl bootout "$domain" "$plist" 2>/dev/null || true
+        launchctl bootstrap "$domain" "$plist"
+        echo "installed: $label (every $((interval / 60)) min)"
+        ;;
+    uninstall)
+        launchctl bootout "$domain" "$plist" 2>/dev/null || true
+        echo "uninstalled: $label"
+        ;;
+    reload)
+        generate_plist
+        launchctl bootout "$domain" "$plist" 2>/dev/null || true
+        launchctl bootstrap "$domain" "$plist"
+        echo "reloaded: $label"
+        ;;
+    status)
+        if launchctl print "$domain/$label" >/dev/null 2>&1; then
+            launchctl print "$domain/$label" \
+                | grep -E '\b(state|pid|last exit code|program =)\b' || true
+        else
+            echo "not loaded"
+        fi
+        ;;
+    run)
+        launchctl kickstart -k "$domain/$label"
+        echo "triggered a run"
+        ;;
+    log)
+        if [[ -f "$log_file" ]]; then
+            tail -f "$log_file"
+        else
+            echo "no log yet at $log_file"
+        fi
+        ;;
+    menubar-install)
+        # In the repo layout the plugin lives in <repo>/swiftbar (sibling of bin/).
+        plugin_dir="$(dirname "$script_dir")/swiftbar"
+        plugin="$plugin_dir/ptm.5m.sh"
+        if [[ ! -f "$plugin" ]]; then
+            echo "error: plugin not found at $plugin" >&2
+            exit 1
+        fi
+        chmod +x "$plugin"
+        if ! command -v brew >/dev/null 2>&1; then
+            echo "error: Homebrew not found; install SwiftBar manually" >&2
+            exit 1
+        fi
+        # Install SwiftBar if absent (idempotent — brew is a no-op if present).
+        if [[ ! -d /Applications/SwiftBar.app ]]; then
+            echo "installing SwiftBar..."
+            brew install --cask swiftbar
+        fi
+        # Point SwiftBar at the repo's plugin dir (keeps the plugin in version control).
+        defaults write com.ameba.SwiftBar PluginDirectory "$plugin_dir"
+        echo "plugin dir set to: $plugin_dir"
+        open -a SwiftBar
+        echo "SwiftBar launched. If prompted, allow it to appear in the menu bar."
+        ;;
+    -h|--help|"")
+        usage
+        ;;
+    *)
+        echo "unknown command: $cmd" >&2
+        usage >&2
+        exit 1
+        ;;
+esac

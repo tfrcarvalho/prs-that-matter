@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Copy a PR URL to the clipboard, then open it in the browser. Used as the
+# SwiftBar click action and available as `ptm open <url>`.
+set -euo pipefail
+
+url="${1:?usage: ptm open <url>}"
+printf '%s' "$url" | /usr/bin/pbcopy
+/usr/bin/open "$url"

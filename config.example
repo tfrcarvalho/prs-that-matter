@@ -1,0 +1,29 @@
+# prs-that-matter (ptm) configuration — copy to ~/.config/ptm/config and edit.
+# This file is sourced as bash, so it's just shell variable assignments.
+
+# Orgs to search for "awaiting my review" and "my own" PRs.
+# Leave empty to search every org you can access.
+ORGS=(my-org another-org)
+
+# Optional display shortening: "fullorg=short". Shown as e.g. mo/repo.
+# Leave empty () to show full owner/repo.
+ORG_SHORT=(my-org=mo)
+
+# Watched paths: surface ANY open PR (even ones you don't review/author) whose
+# changed files match these globs. Each entry is:
+#   "SCOPE glob1 glob2 ..."
+# SCOPE is an org (search the whole org) or owner/repo (search one repo).
+# Globs use shell-style * and ? (and * crosses '/', so "frontend/*" matches
+# anything under frontend/). Examples:
+#
+# WATCH=(
+#   "my-org/my-repo frontend/* packages/ui/*"
+#   "my-org infra/* *.tf"
+# )
+WATCH=()
+
+# Max open PRs scanned per WATCH entry (cost guard for org-wide scopes).
+WATCH_LIMIT=100
+
+# Notify (via the launchd job) when a new watched-path PR appears.
+NOTIFY_WATCHED=true
